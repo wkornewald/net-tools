@@ -29,6 +29,32 @@ pub struct UdpSocket {
     is_broken: AtomicBool,
 }
 
+/// Polls send readiness, returning `Pending` only if the kernel's send buffer
+/// is full.
+///
+/// A plain `poll_send_ready` also returns `Pending` when the task has used up
+/// tokio's cooperative budget (128 operations per task poll), even though the
+/// socket is writable. That `Pending` only means "yield to other tasks for a
+/// moment", not "the socket is busy".
+///
+/// iroh's transport sender does not wait on `Pending`. It drops the datagram.
+/// Then, noq counts it as lost and retransmits and slows down.
+/// noq sends many datagrams per task poll, so under high load, without this
+/// helper, the tokio budget would run out and packet sends would get dropped
+/// Fast senders could see >80% packet loss.
+///
+/// Polling outside the budget ([`tokio::task::unconstrained`]) removes these
+/// false `Pending`s, so iroh only drops a datagram when the socket really
+/// cannot take it. This doesn't starve other tasks, because noq already
+/// limits how much it sends per task poll before yielding.
+fn poll_send_ready_uncoop(
+    socket: &tokio::net::UdpSocket,
+    cx: &mut std::task::Context<'_>,
+) -> Poll<io::Result<()>> {
+    let ready = tokio::task::unconstrained(std::future::poll_fn(|cx| socket.poll_send_ready(cx)));
+    std::pin::pin!(ready).poll(cx)
+}
+
 /// UDP socket read/write buffer size (7MB). The value of 7MB is chosen as it
 /// is the max supported by a default configuration of macOS. Some platforms will silently clamp the value.
 const SOCKET_BUFFER_SIZE: usize = 7 << 20;
@@ -428,7 +454,7 @@ impl UdpSocket {
             let guard = std::task::ready!(self.poll_read_socket(&self.send_waker, cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
+            match poll_send_ready_uncoop(socket, cx) {
                 Poll::Pending => {
                     self.send_waker.register(cx.waker());
                     return Poll::Pending;
@@ -486,7 +512,7 @@ impl UdpSocket {
             let guard = n0_future::ready!(self.poll_read_socket(&self.send_waker, cx));
             let (socket, state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
+            match poll_send_ready_uncoop(socket, cx) {
                 Poll::Pending => {
                     self.send_waker.register(cx.waker());
                     return Poll::Pending;
@@ -770,7 +796,7 @@ impl Future for SendFut<'_, '_> {
                 n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
+            match poll_send_ready_uncoop(socket, cx) {
                 Poll::Pending => {
                     self.socket.send_waker.register(cx.waker());
                     return Poll::Pending;
@@ -820,7 +846,7 @@ impl Future for SendToFut<'_, '_> {
                 n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
             let (socket, _state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
+            match poll_send_ready_uncoop(socket, cx) {
                 Poll::Pending => {
                     self.socket.send_waker.register(cx.waker());
                     return Poll::Pending;
@@ -1189,7 +1215,7 @@ impl Future for SendFutNoq<'_, '_> {
                 n0_future::ready!(self.socket.poll_read_socket(&self.socket.send_waker, cx));
             let (socket, state) = guard.try_get_connected()?;
 
-            match socket.poll_send_ready(cx) {
+            match poll_send_ready_uncoop(socket, cx) {
                 Poll::Pending => {
                     self.socket.send_waker.register(cx.waker());
                     return Poll::Pending;
@@ -1445,6 +1471,48 @@ mod tests {
 
         assert_eq!(&buf[..n], b"hello");
         assert_eq!(from, sender_addr);
+
+        Ok(())
+    }
+
+    /// Sending many datagrams within one task poll must not be refused just
+    /// because the task used up tokio's cooperative budget (128 operations).
+    /// iroh drops a datagram whenever `poll_send_noq` returns `Pending`, so a
+    /// budget-based `Pending` on a writable socket would be lost data.
+    #[tokio::test]
+    async fn test_poll_send_noq_ignores_coop_budget() -> TestResult {
+        const COUNT: usize = 300;
+
+        let receiver = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let sender = UdpSocket::bind_local(IpFamily::V4, 0)?;
+        let transmit = Transmit {
+            destination: receiver.local_addr()?,
+            ecn: None,
+            contents: &[0u8; 100],
+            segment_size: None,
+            src_ip: None,
+        };
+
+        // A fresh socket is only known to be writable once the reactor has
+        // reported it, so send once before the burst.
+        sender
+            .send_to(transmit.contents, transmit.destination)
+            .await?;
+
+        // All sends happen within a single poll of this task, as in noq's
+        // connection driver.
+        let pending = std::future::poll_fn(|cx| {
+            let mut pending = 0;
+            for _ in 0..COUNT {
+                match sender.poll_send_noq(cx, &transmit) {
+                    Poll::Ready(res) => res?,
+                    Poll::Pending => pending += 1,
+                }
+            }
+            Poll::Ready(io::Result::Ok(pending))
+        })
+        .await?;
+        assert_eq!(pending, 0, "writable socket reported Pending");
 
         Ok(())
     }
